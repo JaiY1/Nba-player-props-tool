@@ -2,7 +2,6 @@ from nba_api.stats.static import players, teams
 from nba_api.stats.endpoints import playergamelog, teamgamelog
 from database import upsert_games, upsert_missed_games
 from datetime import datetime
-from requests.exceptions import RequestException, Timeout
 import time
 
 
@@ -37,7 +36,11 @@ def fetch_and_store(player_name: str, season: str = "2025-26"):
             season_type_all_star="Regular Season"
         )
         df = log.get_data_frames()[0]
-    except (RequestException, Timeout) as e:
+    except Exception:
+        # Covers both network failures (RequestException/Timeout) and NBA.com
+        # blocking cloud IPs with a non-JSON/error body instead of a proper
+        # HTTP error — nba_api then raises JSONDecodeError/KeyError deep
+        # inside its own parsing, not a requests exception.
         return None, (
             "Couldn't reach NBA.com's stats API right now (it sometimes blocks "
             "requests from cloud hosting providers). Try again in a bit, or use "
@@ -95,7 +98,7 @@ def fetch_and_store(player_name: str, season: str = "2025-26"):
         try:
             team_log = teamgamelog.TeamGameLog(team_id=team_id, season=season)
             team_df = team_log.get_data_frames()[0]
-        except (RequestException, Timeout):
+        except Exception:
             # Missed-game tracking is supplementary — the player's own game
             # log above already saved successfully, so don't fail the whole
             # search over this secondary lookup.
