@@ -2,6 +2,7 @@ from nba_api.stats.static import players, teams
 from nba_api.stats.endpoints import playergamelog, teamgamelog
 from database import upsert_games, upsert_missed_games
 from datetime import datetime
+from requests.exceptions import RequestException, Timeout
 import time
 
 
@@ -29,12 +30,19 @@ def fetch_and_store(player_name: str, season: str = "2025-26"):
         return None, f"Player '{player_name}' not found."
 
     time.sleep(0.6)
-    log = playergamelog.PlayerGameLog(
-        player_id=player["id"],
-        season=season,
-        season_type_all_star="Regular Season"
-    )
-    df = log.get_data_frames()[0]
+    try:
+        log = playergamelog.PlayerGameLog(
+            player_id=player["id"],
+            season=season,
+            season_type_all_star="Regular Season"
+        )
+        df = log.get_data_frames()[0]
+    except (RequestException, Timeout) as e:
+        return None, (
+            "Couldn't reach NBA.com's stats API right now (it sometimes blocks "
+            "requests from cloud hosting providers). Try again in a bit, or use "
+            "the WNBA demo dataset in the meantime."
+        )
 
     if df.empty:
         return player["full_name"], "No game data found for this season."
@@ -84,11 +92,17 @@ def fetch_and_store(player_name: str, season: str = "2025-26"):
                 cutoff = g["game_date"]
 
         time.sleep(0.6)
-        team_log = teamgamelog.TeamGameLog(team_id=team_id, season=season)
-        team_df = team_log.get_data_frames()[0]
+        try:
+            team_log = teamgamelog.TeamGameLog(team_id=team_id, season=season)
+            team_df = team_log.get_data_frames()[0]
+        except (RequestException, Timeout):
+            # Missed-game tracking is supplementary — the player's own game
+            # log above already saved successfully, so don't fail the whole
+            # search over this secondary lookup.
+            team_df = None
 
         missed = []
-        for _, row in team_df.iterrows():
+        for _, row in (team_df.iterrows() if team_df is not None else []):
             iso_date = to_iso(row["GAME_DATE"])
             if iso_date not in played_dates and (cutoff is None or iso_date >= cutoff):
                 missed.append({
