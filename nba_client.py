@@ -1,26 +1,93 @@
-from nba_api.stats.static import players, teams
-from nba_api.stats.endpoints import playergamelog, teamgamelog
+import requests
 from database import upsert_games, upsert_missed_games
-from datetime import datetime
-import time
+
+# Unofficial JSON endpoints behind espn.com's own site (no key required). Used
+# instead of nba_api/stats.nba.com because NBA.com blocklists cloud/datacenter
+# IP ranges (Render, AWS, Heroku, etc.) — see nba_client's git history for the
+# 500s that caused. ESPN's site API is a different backend, not subject to
+# that block. It's undocumented and could change without notice, same risk
+# category nba_api itself carried.
+SEARCH_URL = "https://site.web.api.espn.com/apis/search/v2"
+GAMELOG_URL = "https://site.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/{id}/gamelog"
+TEAMS_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams"
+TEAM_SCHEDULE_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{team_id}/schedule"
+
+REQUEST_TIMEOUT = 12  # comfortably under gunicorn's worker timeout (see Procfile)
+
+_TEAM_ID_BY_ABBREV = {}
 
 
-def to_iso(date_str: str) -> str:
-    """Convert 'Mar 23, 2026' -> '2026-03-23' for proper sorting/comparison."""
-    return datetime.strptime(date_str, "%b %d, %Y").strftime("%Y-%m-%d")
+def _season_to_espn_year(season: str) -> int:
+    """'2025-26' -> 2026. ESPN keys seasons by their ending year."""
+    return int(season.split("-")[0]) + 1
 
 
 def find_player(name: str):
-    matches = players.find_players_by_full_name(name)
-    if not matches:
-        all_players = players.get_players()
-        matches = [p for p in all_players if name.lower() in p["full_name"].lower()]
-    return matches[0] if matches else None
+    """Look up an NBA player by name via ESPN's site search. Returns
+    {"id": <espn athlete id str>, "full_name": ...} or None."""
+    resp = requests.get(SEARCH_URL, params={"query": name, "limit": 5}, timeout=REQUEST_TIMEOUT)
+    resp.raise_for_status()
+    data = resp.json()
+
+    for group in data.get("results", []):
+        if group.get("type") != "player":
+            continue
+        for item in group.get("contents", []):
+            if item.get("sport") != "basketball" or item.get("defaultLeagueSlug") != "nba":
+                continue
+            uid = item.get("uid", "")
+            athlete_id = uid.split("a:")[-1] if "a:" in uid else None
+            if not athlete_id or not athlete_id.isdigit():
+                continue
+            return {"id": athlete_id, "full_name": item["displayName"]}
+    return None
+
+
+def _load_team_ids():
+    global _TEAM_ID_BY_ABBREV
+    if _TEAM_ID_BY_ABBREV:
+        return
+    resp = requests.get(TEAMS_URL, timeout=REQUEST_TIMEOUT)
+    resp.raise_for_status()
+    teams = resp.json()["sports"][0]["leagues"][0]["teams"]
+    _TEAM_ID_BY_ABBREV = {t["team"]["abbreviation"]: t["team"]["id"] for t in teams}
 
 
 def get_team_id(abbreviation: str):
-    match = teams.find_team_by_abbreviation(abbreviation)
-    return match["id"] if match else None
+    _load_team_ids()
+    return _TEAM_ID_BY_ABBREV.get(abbreviation)
+
+
+def _num(value) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _regular_season_events(gamelog: dict):
+    """Flatten ESPN's seasonTypes -> categories(months) -> events structure
+    down to just the Regular Season events, matched up with their metadata
+    from the top-level events dict."""
+    events_meta = gamelog.get("events", {})
+    names = gamelog.get("names", [])
+    idx = {n: i for i, n in enumerate(names)}
+    required = ["points", "totalRebounds", "assists", "blocks", "steals",
+                "threePointFieldGoalsMade-threePointFieldGoalsAttempted",
+                "threePointPct", "freeThrowPct", "fieldGoalPct"]
+    if not all(r in idx for r in required):
+        return [], idx
+
+    rows = []
+    for season_type in gamelog.get("seasonTypes", []):
+        if "Regular Season" not in season_type.get("displayName", ""):
+            continue
+        for category in season_type.get("categories", []):
+            for event in category.get("events", []):
+                meta = events_meta.get(event.get("eventId"))
+                if meta:
+                    rows.append((meta, event["stats"]))
+    return rows, idx
 
 
 def fetch_and_store(player_name: str, season: str = "2025-26"):
@@ -28,94 +95,113 @@ def fetch_and_store(player_name: str, season: str = "2025-26"):
     if not player:
         return None, f"Player '{player_name}' not found."
 
-    time.sleep(0.6)
+    espn_season = _season_to_espn_year(season)
     try:
-        log = playergamelog.PlayerGameLog(
-            player_id=player["id"],
-            season=season,
-            season_type_all_star="Regular Season",
-            timeout=15,
+        resp = requests.get(
+            GAMELOG_URL.format(id=player["id"]),
+            params={"season": espn_season},
+            timeout=REQUEST_TIMEOUT,
         )
-        df = log.get_data_frames()[0]
+        resp.raise_for_status()
+        gamelog = resp.json()
     except Exception:
-        # Covers both network failures (RequestException/Timeout) and NBA.com
-        # blocking cloud IPs with a non-JSON/error body instead of a proper
-        # HTTP error — nba_api then raises JSONDecodeError/KeyError deep
-        # inside its own parsing, not a requests exception.
         return None, (
-            "Couldn't reach NBA.com's stats API right now (it sometimes blocks "
-            "requests from cloud hosting providers). Try again in a bit, or use "
-            "the WNBA demo dataset in the meantime."
+            "Couldn't reach the stats API right now. Try again in a bit, or "
+            "use the WNBA demo dataset in the meantime."
         )
 
-    if df.empty:
+    rows, idx = _regular_season_events(gamelog)
+    if not rows:
         return player["full_name"], "No game data found for this season."
-
-    # Player's team abbreviation is always first 3 chars of MATCHUP
-    team_abbrev = df.iloc[0]["MATCHUP"][:3]
-    team_id = get_team_id(team_abbrev)
 
     games = []
     played_dates = set()
-    for _, row in df.iterrows():
-        iso_date = to_iso(row["GAME_DATE"])
+    for meta, stats in rows:
+        iso_date = meta["gameDate"][:10]
         played_dates.add(iso_date)
+        team_abbrev = meta["team"]["abbreviation"]
+        opp_abbrev = meta["opponent"]["abbreviation"]
+        matchup = f"{team_abbrev} {meta['atVs']} {opp_abbrev}"
+
+        fg3_field = stats[idx["threePointFieldGoalsMade-threePointFieldGoalsAttempted"]]
+        fg3_made = int(fg3_field.split("-")[0]) if fg3_field and "-" in fg3_field else 0
+
         games.append({
-            "player_id": player["id"],
+            "player_id": int(player["id"]),
             "player_name": player["full_name"],
             "season": season,
             "game_date": iso_date,
-            "matchup": row["MATCHUP"],
-            "pts": int(row["PTS"]),
-            "reb": int(row["REB"]),
-            "ast": int(row["AST"]),
-            "fg3m": int(row["FG3M"]),
-            "fg3_pct": float(row["FG3_PCT"]) if row["FG3_PCT"] else 0.0,
-            "blk": int(row["BLK"]),
-            "stl": int(row["STL"]),
-            "ft_pct": float(row["FT_PCT"]) if row["FT_PCT"] else 0.0,
-            "fg_pct": float(row["FG_PCT"]) if row["FG_PCT"] else 0.0,
+            "matchup": matchup,
+            "pts": int(_num(stats[idx["points"]])),
+            "reb": int(_num(stats[idx["totalRebounds"]])),
+            "ast": int(_num(stats[idx["assists"]])),
+            "fg3m": fg3_made,
+            "fg3_pct": _num(stats[idx["threePointPct"]]) / 100,
+            "blk": int(_num(stats[idx["blocks"]])),
+            "stl": int(_num(stats[idx["steals"]])),
+            "ft_pct": _num(stats[idx["freeThrowPct"]]) / 100,
+            "fg_pct": _num(stats[idx["fieldGoalPct"]]) / 100,
         })
 
     upsert_games(games)
 
-    # Fetch team schedule to find missed games
-    if team_id:
-        # If the player was traded mid-season, only count games from the start of
-        # their current stint with this team — earlier schedule slots (including a
-        # prior stint with the same team, if re-traded back) belong to a team they
-        # weren't on and would show up as false "missed" games
-        traded = any(g["matchup"][:3] != team_abbrev for g in games)
-        cutoff = None
-        if traded:
-            games_desc = sorted(games, key=lambda g: g["game_date"], reverse=True)
-            cutoff = games_desc[0]["game_date"]
-            for g in games_desc:
-                if g["matchup"][:3] != team_abbrev:
-                    break
-                cutoff = g["game_date"]
+    # Determine the player's current team (most recent game) and, if they
+    # were traded mid-season, the date their current stint started — earlier
+    # schedule slots belong to a team they weren't on and would otherwise
+    # show up as false "missed" games.
+    games_desc = sorted(games, key=lambda g: g["game_date"], reverse=True)
+    team_abbrev = games_desc[0]["matchup"].split()[0]
+    traded = any(g["matchup"].split()[0] != team_abbrev for g in games_desc)
+    cutoff = None
+    if traded:
+        cutoff = games_desc[0]["game_date"]
+        for g in games_desc:
+            if g["matchup"].split()[0] != team_abbrev:
+                break
+            cutoff = g["game_date"]
 
-        time.sleep(0.6)
-        try:
-            team_log = teamgamelog.TeamGameLog(team_id=team_id, season=season, timeout=15)
-            team_df = team_log.get_data_frames()[0]
-        except Exception:
-            # Missed-game tracking is supplementary — the player's own game
-            # log above already saved successfully, so don't fail the whole
-            # search over this secondary lookup.
-            team_df = None
+    try:
+        team_id = get_team_id(team_abbrev)
+        schedule = None
+        if team_id:
+            resp = requests.get(
+                TEAM_SCHEDULE_URL.format(team_id=team_id),
+                params={"season": espn_season, "seasontype": 2},
+                timeout=REQUEST_TIMEOUT,
+            )
+            resp.raise_for_status()
+            schedule = resp.json()
+    except Exception:
+        # Missed-game tracking is supplementary — the player's own game log
+        # above already saved successfully, so don't fail the whole search
+        # over this secondary lookup.
+        schedule = None
 
-        missed = []
-        for _, row in (team_df.iterrows() if team_df is not None else []):
-            iso_date = to_iso(row["GAME_DATE"])
-            if iso_date not in played_dates and (cutoff is None or iso_date >= cutoff):
-                missed.append({
-                    "player_id": player["id"],
-                    "player_name": player["full_name"],
-                    "season": season,
-                    "game_date": iso_date,
-                    "matchup": row["MATCHUP"],
-                })
-        upsert_missed_games(missed)
+    missed = []
+    for event in (schedule.get("events", []) if schedule else []):
+        competition = event["competitions"][0]
+        status = competition.get("status", {}).get("type", {})
+        if not status.get("completed"):
+            continue
+        iso_date = event["date"][:10]
+        if iso_date in played_dates or (cutoff and iso_date < cutoff):
+            continue
+
+        competitors = competition["competitors"]
+        home = next(c for c in competitors if c["homeAway"] == "home")
+        away = next(c for c in competitors if c["homeAway"] == "away")
+        if home["team"]["abbreviation"] == team_abbrev:
+            matchup = f"{team_abbrev} vs {away['team']['abbreviation']}"
+        else:
+            matchup = f"{team_abbrev} @ {home['team']['abbreviation']}"
+
+        missed.append({
+            "player_id": int(player["id"]),
+            "player_name": player["full_name"],
+            "season": season,
+            "game_date": iso_date,
+            "matchup": matchup,
+        })
+    upsert_missed_games(missed)
 
     return player["full_name"], None
