@@ -2,11 +2,18 @@ import os
 import re
 import threading
 from flask import Flask, request, jsonify, render_template
-from database import init_db, get_player_games, get_missed_games, get_all_team_games
+from datetime import date
+from database import (
+    init_db, upsert_games, get_player_games, get_missed_games, get_all_team_games,
+    get_all_cached_prop_lines, save_prop_line, was_prop_check_done, mark_prop_check_done,
+)
 from nba_client import fetch_and_store
+from odds_client import find_all_player_prop_lines
+from mock_wnba_data import find_mock_player, seed_mock_data, MOCK_SEASON
 
 app = Flask(__name__)
 init_db()
+seed_mock_data(upsert_games)
 
 STAT_FIELDS = {
     "points": "pts", "pts": "pts",
@@ -26,6 +33,11 @@ STAT_LABELS = {
     "blk": "blocks", "stl": "steals",
     "ft_pct": "FT%", "fg_pct": "FG%"
 }
+
+# Phrasing guaranteed to match a STAT_FIELDS key, for auto-building a question
+# from a clicked prop-line chip (STAT_LABELS' "3-pointers made" doesn't match
+# any STAT_FIELDS key, so fg3m needs its own entry here).
+QUESTION_PHRASES = {"pts": "points", "reb": "rebounds", "ast": "assists", "fg3m": "three pointers"}
 
 
 def parse_question(question: str):
@@ -144,14 +156,19 @@ def search():
     if not player_name:
         return jsonify({"error": "Player name required."}), 400
 
-    full_name, err = fetch_and_store(player_name, season)
-    if err:
-        return jsonify({"error": err}), 404
+    mock_name = find_mock_player(player_name)
+    if mock_name:
+        full_name, season = mock_name, MOCK_SEASON
+    else:
+        full_name, err = fetch_and_store(player_name, season)
+        if err:
+            return jsonify({"error": err}), 404
 
     games = get_player_games(full_name, season)
     missed = get_missed_games(full_name, season)
     return jsonify({
         "player": full_name,
+        "season": season,
         "games_loaded": len(games),
         "missed_games_total": len(missed)
     })
@@ -167,6 +184,10 @@ def ask():
 
     if not player_name or not question:
         return jsonify({"error": "Player and question are required."}), 400
+
+    mock_name = find_mock_player(player_name)
+    if mock_name:
+        player_name, season = mock_name, MOCK_SEASON
 
     all_games = get_player_games(player_name, season)
     if not all_games:
@@ -185,8 +206,12 @@ def ask():
     if not stat_field:
         return jsonify({"error": "Couldn't understand the stat. Try mentioning points, rebounds, assists, etc."}), 400
 
+    if not games:
+        return jsonify({"error": f"{player_name} didn't play in any of the last {last_n} games."}), 404
+
     stats = compute_stats(games, stat_field, threshold)
     stat_label = STAT_LABELS.get(stat_field, stat_field)
+    prop_line = get_prop_lines(player_name).get(stat_field)
 
     scope = f"last {last_n} games" if last_n > 0 else "this season"
     answer_parts = [
@@ -197,6 +222,10 @@ def ask():
         answer_parts.append(
             f"He hit {threshold}+ {stat_label} in {stats['games_above']} of {stats['games_counted']} games ({stats['frequency_pct']}% of the time)."
         )
+    if prop_line:
+        answer_parts.append(
+            f"Today's {prop_line['bookmaker']} line is {prop_line['line']} {stat_label}."
+        )
 
     injury_warning = None
     if last_n > 0 and missed_in_window:
@@ -205,12 +234,85 @@ def ask():
             f"(DNP/Injury). Stats reflect only {len(games)} played games."
         )
 
+    game_log = [
+        {"date": g["game_date"], "opp": _opponent(g["matchup"]), "value": g[stat_field]}
+        for g in games
+    ]
+    game_log += [
+        {"date": m["game_date"], "opp": _opponent(m["matchup"]), "value": None}
+        for m in missed_in_window
+    ]
+    game_log.sort(key=lambda g: g["date"], reverse=True)
+
     return jsonify({
         "answer": " ".join(answer_parts),
         "stats": stats,
+        "stat_label": stat_label,
         "injury_warning": injury_warning,
-        "missed_games": [m["game_date"] + " " + m["matchup"] for m in missed_in_window]
+        "missed_games": [m["game_date"] + " " + m["matchup"] for m in missed_in_window],
+        "prop_line": prop_line,
+        "games": game_log
     })
+
+
+def _opponent(matchup: str) -> str:
+    """Last token of a matchup string is always the opponent abbreviation,
+    whether it's nba_api's "LAL @ POR" or the mock dataset's "WAS vs. NYL"."""
+    return matchup.split()[-1] if matchup else ""
+
+
+@app.route("/api/prop-lines", methods=["POST"])
+def prop_lines():
+    """Today's sportsbook lines for every tracked stat, for the UI to render as
+    clickable chips. Player data must already be loaded via /api/search."""
+    data = request.json
+    player_name = data.get("player", "").strip()
+    season = data.get("season", "2025-26")
+
+    if not player_name:
+        return jsonify({"error": "Player name required."}), 400
+
+    mock_name = find_mock_player(player_name)
+    if mock_name:
+        player_name, season = mock_name, MOCK_SEASON
+
+    games = get_player_games(player_name, season)
+    if not games:
+        return jsonify({"error": f"No data for {player_name}. Search them first."}), 404
+
+    lines = get_prop_lines(player_name)
+    enriched = {
+        stat_field: {
+            **line,
+            "stat_label": STAT_LABELS.get(stat_field, stat_field),
+            "question_phrase": QUESTION_PHRASES.get(stat_field, stat_field),
+        }
+        for stat_field, line in lines.items()
+    }
+    return jsonify({"lines": enriched})
+
+
+def get_prop_lines(player_name: str):
+    """Best-effort, cached lookup of today's sportsbook lines across every
+    tracked stat. Returns {} on any failure (missing API key, odds not found,
+    etc.) — this is a supplementary feature and must never break the core
+    stats tool. Caches a "checked, nothing found" result too, so a player
+    with no live lines doesn't re-hit SharpAPI on every request."""
+    today = date.today().isoformat()
+    cached = get_all_cached_prop_lines(player_name, today)
+    if cached:
+        return cached
+    if was_prop_check_done(player_name, today):
+        return {}
+
+    lines = find_all_player_prop_lines(player_name)
+    for stat_field, line in lines.items():
+        save_prop_line(
+            player_name, stat_field, today, line["bookmaker"],
+            line["line"], line["over_price"], line["under_price"], today
+        )
+    mark_prop_check_done(player_name, today, today)
+    return lines
 
 
 if __name__ == "__main__":

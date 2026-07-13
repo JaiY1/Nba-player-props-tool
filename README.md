@@ -19,18 +19,25 @@ _"He hit 3.0+ 3-pointers made in 6 of 10 games (60.0% of the time)."_
    denominator isn't silently wrong.
 4. Handles mid-season trades — only counts games from the player's current
    stint with a team.
+5. Click "Show Today's Lines" to pull real sportsbook prop lines (points,
+   rebounds, assists, 3-pointers) for that player and auto-run the hit-rate
+   comparison against whichever one you click.
 
 ## Stack
 
 - Flask + SQLite (`database.py`)
 - [`nba_api`](https://github.com/swar/nba_api) for game logs and player
   search
+- [SharpAPI](https://sharpapi.io) for live player prop lines
+  (`odds_client.py`) — free tier covers DraftKings + FanDuel
 - Vanilla JS/HTML front end (`templates/index.html`), no build step
 
 ## Running locally
 
 ```bash
 pip install -r requirements.txt
+cp .env.example .env   # add a free SharpAPI key from sharpapi.io (optional —
+                        # the app works fine without it, just no prop lines)
 python app.py          # http://localhost:5000
 ```
 
@@ -53,3 +60,8 @@ so both platforms can build and run it with no extra config:
   searched.
 - Player popularity ranking (used to sort search suggestions) loads in a
   background thread on startup so it doesn't block the server.
+- Prop lines are cached per player/stat/day in SQLite so repeated lookups
+  don't re-hit SharpAPI's rate limit (free tier: 12 requests/min).
+- SharpAPI's free tier is DraftKings + FanDuel only, and coverage depends on
+  what's actually being played — during the NBA off-season, lines will show
+  up for WNBA and NBA Summer League games rather than regular-season stars.

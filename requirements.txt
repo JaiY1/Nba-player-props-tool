@@ -1,3 +1,5 @@
 flask
 nba_api
 gunicorn
+requests
+python-dotenv

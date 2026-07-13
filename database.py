@@ -49,6 +49,72 @@ def init_db():
         CREATE UNIQUE INDEX IF NOT EXISTS idx_missed_game
         ON missed_games (player_id, game_date)
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS prop_lines (
+            player_name TEXT,
+            stat_field TEXT,
+            game_date TEXT,
+            bookmaker TEXT,
+            line REAL,
+            over_price REAL,
+            under_price REAL,
+            fetched_at TEXT,
+            PRIMARY KEY (player_name, stat_field, game_date)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS prop_lines_checked (
+            player_name TEXT,
+            game_date TEXT,
+            checked_at TEXT,
+            PRIMARY KEY (player_name, game_date)
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+def get_all_cached_prop_lines(player_name: str, game_date: str):
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT * FROM prop_lines WHERE LOWER(player_name) = LOWER(?) AND game_date = ?",
+        (player_name, game_date)
+    ).fetchall()
+    conn.close()
+    return {r["stat_field"]: dict(r) for r in rows}
+
+
+def was_prop_check_done(player_name: str, game_date: str) -> bool:
+    """True if we already tried SharpAPI for this player today, even if it
+    found nothing — lets get_prop_lines() skip re-hitting the live API for
+    every request when a player simply has no lines posted."""
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT 1 FROM prop_lines_checked WHERE LOWER(player_name) = LOWER(?) AND game_date = ?",
+        (player_name, game_date)
+    ).fetchone()
+    conn.close()
+    return row is not None
+
+
+def mark_prop_check_done(player_name: str, game_date: str, checked_at: str):
+    conn = get_conn()
+    conn.execute(
+        "INSERT OR REPLACE INTO prop_lines_checked (player_name, game_date, checked_at) VALUES (?, ?, ?)",
+        (player_name.lower(), game_date, checked_at)
+    )
+    conn.commit()
+    conn.close()
+
+
+def save_prop_line(player_name: str, stat_field: str, game_date: str, bookmaker: str,
+                    line: float, over_price: float, under_price: float, fetched_at: str):
+    conn = get_conn()
+    conn.execute("""
+        INSERT OR REPLACE INTO prop_lines
+            (player_name, stat_field, game_date, bookmaker, line, over_price, under_price, fetched_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """, (player_name.lower(), stat_field, game_date, bookmaker, line, over_price, under_price, fetched_at))
     conn.commit()
     conn.close()
 
