@@ -220,7 +220,7 @@ def ask():
     ]
     if threshold is not None:
         answer_parts.append(
-            f"He hit {threshold}+ {stat_label} in {stats['games_above']} of {stats['games_counted']} games ({stats['frequency_pct']}% of the time)."
+            f"Hit {threshold}+ {stat_label} in {stats['games_above']} of {stats['games_counted']} games ({stats['frequency_pct']}% of the time)."
         )
     if prop_line:
         answer_parts.append(

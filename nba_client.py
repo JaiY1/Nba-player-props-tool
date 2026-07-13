@@ -8,23 +8,36 @@ from database import upsert_games, upsert_missed_games
 # that block. It's undocumented and could change without notice, same risk
 # category nba_api itself carried.
 SEARCH_URL = "https://site.web.api.espn.com/apis/search/v2"
-GAMELOG_URL = "https://site.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/{id}/gamelog"
-TEAMS_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams"
-TEAM_SCHEDULE_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{team_id}/schedule"
+GAMELOG_URL = "https://site.api.espn.com/apis/common/v3/sports/basketball/{sport}/athletes/{id}/gamelog"
+TEAMS_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/{sport}/teams"
+TEAM_SCHEDULE_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/{sport}/teams/{team_id}/schedule"
 
 REQUEST_TIMEOUT = 12  # comfortably under gunicorn's worker timeout (see Procfile)
 
-_TEAM_ID_BY_ABBREV = {}
+# WNBA seasons are labeled by a single year ("WNBA-2026"), NBA seasons span
+# two ("2025-26") — that prefix is how we tell live WNBA searches apart from
+# NBA ones. "WNBA-DEMO" (the synthetic mock dataset) never reaches this
+# module — app.py intercepts and short-circuits it before calling here.
+WNBA_SEASON_PREFIX = "WNBA-"
+
+_TEAM_ID_BY_ABBREV = {}  # sport -> {abbrev: espn team id}
 
 
-def _season_to_espn_year(season: str) -> int:
-    """'2025-26' -> 2026. ESPN keys seasons by their ending year."""
+def _sport_for_season(season: str) -> str:
+    return "wnba" if season.startswith(WNBA_SEASON_PREFIX) else "nba"
+
+
+def _season_to_espn_year(season: str, sport: str) -> int:
+    """NBA: '2025-26' -> 2026 (ESPN keys by ending year).
+    WNBA: 'WNBA-2026' -> 2026 (single-year season)."""
+    if sport == "wnba":
+        return int(season[len(WNBA_SEASON_PREFIX):])
     return int(season.split("-")[0]) + 1
 
 
-def find_player(name: str):
-    """Look up an NBA player by name via ESPN's site search. Returns
-    {"id": <espn athlete id str>, "full_name": ...} or None."""
+def find_player(name: str, sport: str = "nba"):
+    """Look up a player by name via ESPN's site search, scoped to one league.
+    Returns {"id": <espn athlete id str>, "full_name": ...} or None."""
     resp = requests.get(SEARCH_URL, params={"query": name, "limit": 5}, timeout=REQUEST_TIMEOUT)
     resp.raise_for_status()
     data = resp.json()
@@ -33,7 +46,7 @@ def find_player(name: str):
         if group.get("type") != "player":
             continue
         for item in group.get("contents", []):
-            if item.get("sport") != "basketball" or item.get("defaultLeagueSlug") != "nba":
+            if item.get("sport") != "basketball" or item.get("defaultLeagueSlug") != sport:
                 continue
             uid = item.get("uid", "")
             athlete_id = uid.split("a:")[-1] if "a:" in uid else None
@@ -43,19 +56,18 @@ def find_player(name: str):
     return None
 
 
-def _load_team_ids():
-    global _TEAM_ID_BY_ABBREV
-    if _TEAM_ID_BY_ABBREV:
+def _load_team_ids(sport: str):
+    if sport in _TEAM_ID_BY_ABBREV:
         return
-    resp = requests.get(TEAMS_URL, timeout=REQUEST_TIMEOUT)
+    resp = requests.get(TEAMS_URL.format(sport=sport), timeout=REQUEST_TIMEOUT)
     resp.raise_for_status()
     teams = resp.json()["sports"][0]["leagues"][0]["teams"]
-    _TEAM_ID_BY_ABBREV = {t["team"]["abbreviation"]: t["team"]["id"] for t in teams}
+    _TEAM_ID_BY_ABBREV[sport] = {t["team"]["abbreviation"]: t["team"]["id"] for t in teams}
 
 
-def get_team_id(abbreviation: str):
-    _load_team_ids()
-    return _TEAM_ID_BY_ABBREV.get(abbreviation)
+def get_team_id(abbreviation: str, sport: str = "nba"):
+    _load_team_ids(sport)
+    return _TEAM_ID_BY_ABBREV[sport].get(abbreviation)
 
 
 def _num(value) -> float:
@@ -91,14 +103,15 @@ def _regular_season_events(gamelog: dict):
 
 
 def fetch_and_store(player_name: str, season: str = "2025-26"):
-    player = find_player(player_name)
+    sport = _sport_for_season(season)
+    player = find_player(player_name, sport=sport)
     if not player:
         return None, f"Player '{player_name}' not found."
 
-    espn_season = _season_to_espn_year(season)
+    espn_season = _season_to_espn_year(season, sport)
     try:
         resp = requests.get(
-            GAMELOG_URL.format(id=player["id"]),
+            GAMELOG_URL.format(sport=sport, id=player["id"]),
             params={"season": espn_season},
             timeout=REQUEST_TIMEOUT,
         )
@@ -161,11 +174,11 @@ def fetch_and_store(player_name: str, season: str = "2025-26"):
             cutoff = g["game_date"]
 
     try:
-        team_id = get_team_id(team_abbrev)
+        team_id = get_team_id(team_abbrev, sport=sport)
         schedule = None
         if team_id:
             resp = requests.get(
-                TEAM_SCHEDULE_URL.format(team_id=team_id),
+                TEAM_SCHEDULE_URL.format(sport=sport, team_id=team_id),
                 params={"season": espn_season, "seasontype": 2},
                 timeout=REQUEST_TIMEOUT,
             )
