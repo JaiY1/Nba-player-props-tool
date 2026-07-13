@@ -33,7 +33,8 @@ def fetch_and_store(player_name: str, season: str = "2025-26"):
         log = playergamelog.PlayerGameLog(
             player_id=player["id"],
             season=season,
-            season_type_all_star="Regular Season"
+            season_type_all_star="Regular Season",
+            timeout=15,
         )
         df = log.get_data_frames()[0]
     except Exception:
@@ -96,7 +97,7 @@ def fetch_and_store(player_name: str, season: str = "2025-26"):
 
         time.sleep(0.6)
         try:
-            team_log = teamgamelog.TeamGameLog(team_id=team_id, season=season)
+            team_log = teamgamelog.TeamGameLog(team_id=team_id, season=season, timeout=15)
             team_df = team_log.get_data_frames()[0]
         except Exception:
             # Missed-game tracking is supplementary — the player's own game
