@@ -160,7 +160,7 @@ def search():
     if mock_name:
         full_name, season = mock_name, MOCK_SEASON
     else:
-        full_name, err = fetch_and_store(player_name, season)
+        full_name, season, err = fetch_and_store(player_name, season)
         if err:
             return jsonify({"error": err}), 404
 

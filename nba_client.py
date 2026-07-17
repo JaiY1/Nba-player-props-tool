@@ -20,6 +20,12 @@ REQUEST_TIMEOUT = 12  # comfortably under gunicorn's worker timeout (see Procfil
 # module — app.py intercepts and short-circuits it before calling here.
 WNBA_SEASON_PREFIX = "WNBA-"
 
+# Each league's current/live season. Used as the fallback target when a search
+# lands on a player from the league that wasn't selected (see fetch_and_store).
+# Kept in sync with the season options in templates/index.html.
+LIVE_NBA_SEASON = "2025-26"
+LIVE_WNBA_SEASON = "WNBA-2026"
+
 _TEAM_ID_BY_ABBREV = {}  # sport -> {abbrev: espn team id}
 
 
@@ -35,25 +41,39 @@ def _season_to_espn_year(season: str, sport: str) -> int:
     return int(season.split("-")[0]) + 1
 
 
-def find_player(name: str, sport: str = "nba"):
-    """Look up a player by name via ESPN's site search, scoped to one league.
-    Returns {"id": <espn athlete id str>, "full_name": ...} or None."""
+def find_player(name: str, preferred_sport: str = "nba"):
+    """Look up a player by name via ESPN's site search across both basketball
+    leagues in a single request. Prefers a match in preferred_sport; if the
+    player only exists in the other league, returns that one instead (the
+    cross-league fallback that lets a WNBA player resolve while an NBA season
+    is selected, and vice versa).
+
+    Returns (player, sport) where player is {"id": ..., "full_name": ...},
+    or (None, None) if no basketball player matched."""
     resp = requests.get(SEARCH_URL, params={"query": name, "limit": 5}, timeout=REQUEST_TIMEOUT)
     resp.raise_for_status()
     data = resp.json()
 
+    fallback = None  # first match in the non-preferred league, if any
     for group in data.get("results", []):
         if group.get("type") != "player":
             continue
         for item in group.get("contents", []):
-            if item.get("sport") != "basketball" or item.get("defaultLeagueSlug") != sport:
+            slug = item.get("defaultLeagueSlug")
+            if item.get("sport") != "basketball" or slug not in ("nba", "wnba"):
                 continue
             uid = item.get("uid", "")
             athlete_id = uid.split("a:")[-1] if "a:" in uid else None
             if not athlete_id or not athlete_id.isdigit():
                 continue
-            return {"id": athlete_id, "full_name": item["displayName"]}
-    return None
+            player = {"id": athlete_id, "full_name": item["displayName"]}
+            if slug == preferred_sport:
+                return player, slug
+            if fallback is None:
+                fallback = (player, slug)
+    if fallback:
+        return fallback
+    return None, None
 
 
 def _load_team_ids(sport: str):
@@ -103,10 +123,19 @@ def _regular_season_events(gamelog: dict):
 
 
 def fetch_and_store(player_name: str, season: str = "2025-26"):
-    sport = _sport_for_season(season)
-    player = find_player(player_name, sport=sport)
+    """Returns (full_name, effective_season, error). effective_season may
+    differ from the requested season when the player belongs to the league
+    that wasn't selected — the caller should use the returned value so the UI
+    and stored rows reflect the league actually loaded."""
+    preferred_sport = _sport_for_season(season)
+    player, sport = find_player(player_name, preferred_sport=preferred_sport)
     if not player:
-        return None, f"Player '{player_name}' not found."
+        return None, season, f"Player '{player_name}' not found."
+
+    # Cross-league fallback: the player is in the other league, so switch to
+    # that league's live season instead of the (mismatched) selected one.
+    if sport != preferred_sport:
+        season = LIVE_WNBA_SEASON if sport == "wnba" else LIVE_NBA_SEASON
 
     espn_season = _season_to_espn_year(season, sport)
     try:
@@ -118,14 +147,14 @@ def fetch_and_store(player_name: str, season: str = "2025-26"):
         resp.raise_for_status()
         gamelog = resp.json()
     except Exception:
-        return None, (
+        return None, season, (
             "Couldn't reach the stats API right now. Try again in a bit, or "
             "use the WNBA demo dataset in the meantime."
         )
 
     rows, idx = _regular_season_events(gamelog)
     if not rows:
-        return player["full_name"], "No game data found for this season."
+        return player["full_name"], season, "No game data found for this season."
 
     games = []
     played_dates = set()
@@ -217,4 +246,4 @@ def fetch_and_store(player_name: str, season: str = "2025-26"):
         })
     upsert_missed_games(missed)
 
-    return player["full_name"], None
+    return player["full_name"], season, None
