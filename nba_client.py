@@ -76,6 +76,26 @@ def find_player(name: str, preferred_sport: str = "nba"):
     return None, None
 
 
+def suggest_players(query: str, limit: int = 10):
+    """Autocomplete source for the search box, backed by the same ESPN search
+    endpoint as find_player so NBA and WNBA names both surface as you type."""
+    resp = requests.get(SEARCH_URL, params={"query": query, "limit": limit}, timeout=REQUEST_TIMEOUT)
+    resp.raise_for_status()
+    data = resp.json()
+
+    names = []
+    for group in data.get("results", []):
+        if group.get("type") != "player":
+            continue
+        for item in group.get("contents", []):
+            if item.get("sport") != "basketball" or item.get("defaultLeagueSlug") not in ("nba", "wnba"):
+                continue
+            name = item.get("displayName")
+            if name and name not in names:
+                names.append(name)
+    return names[:limit]
+
+
 def _load_team_ids(sport: str):
     if sport in _TEAM_ID_BY_ABBREV:
         return

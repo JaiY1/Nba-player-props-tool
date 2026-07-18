@@ -1,13 +1,12 @@
 import os
 import re
-import threading
 from flask import Flask, request, jsonify, render_template
 from datetime import date
 from database import (
     init_db, upsert_games, get_player_games, get_missed_games, get_all_team_games,
     get_all_cached_prop_lines, save_prop_line, was_prop_check_done, mark_prop_check_done,
 )
-from nba_client import fetch_and_store
+from nba_client import fetch_and_store, suggest_players
 from odds_client import find_all_player_prop_lines
 from mock_wnba_data import find_mock_player, seed_mock_data, MOCK_SEASON
 
@@ -101,50 +100,18 @@ def index():
     return render_template("index.html")
 
 
-PLAYER_POPULARITY = {}  # player_id -> rank, loaded at startup
-
-
-def load_popularity(season: str = "2025-26"):
-    """Rank all players by minutes played this season. Starters > bench > rest."""
-    global PLAYER_POPULARITY
-    try:
-        from nba_api.stats.endpoints import leaguedashplayerstats
-        import time
-        time.sleep(0.6)
-        stats = leaguedashplayerstats.LeagueDashPlayerStats(
-            season=season,
-            per_mode_detailed="PerGame",
-            season_type_all_star="Regular Season"
-        )
-        df = stats.get_data_frames()[0]
-        df = df.sort_values("MIN", ascending=False).reset_index(drop=True)
-        PLAYER_POPULARITY = {int(row["PLAYER_ID"]): idx for idx, row in df.iterrows()}
-        print(f"Loaded popularity for {len(PLAYER_POPULARITY)} players.")
-    except Exception as e:
-        print(f"Could not load popularity rankings: {e}")
-
-
-# Load in the background so server startup isn't blocked on the NBA stats API
-threading.Thread(target=load_popularity, daemon=True).start()
-
-
 @app.route("/api/players")
 def player_suggestions():
-    query = request.args.get("q", "").strip().lower()
+    query = request.args.get("q", "").strip()
     if len(query) < 2:
         return jsonify([])
 
-    from nba_api.stats.static import players as nba_players
-    all_players = nba_players.get_players()
-
-    matches = [p for p in all_players if query in p["full_name"].lower()]
-    # Sort: minutes-based rank first, then active, then alphabetical
-    matches.sort(key=lambda p: (
-        PLAYER_POPULARITY.get(p["id"], 9999),
-        not p["is_active"],
-        p["full_name"]
-    ))
-    return jsonify([p["full_name"] for p in matches[:10]])
+    try:
+        names = suggest_players(query)
+    except Exception:
+        # ESPN search hiccup — fail quiet, the box just shows no suggestions.
+        names = []
+    return jsonify(names)
 
 
 @app.route("/api/search", methods=["POST"])
