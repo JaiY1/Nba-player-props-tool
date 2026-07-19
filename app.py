@@ -176,7 +176,15 @@ def ask():
     if not games:
         return jsonify({"error": f"{player_name} didn't play in any of the last {last_n} games."}), 404
 
+    # Percent stats are stored as fractions (0.47) but people ask in percent
+    # ("over 45 fg%") — normalize the threshold for comparison, display as asked.
+    display_threshold = threshold
+    if stat_field.endswith("_pct") and threshold is not None and threshold > 1:
+        threshold = threshold / 100
+
     stats = compute_stats(games, stat_field, threshold)
+    if threshold is not None:
+        stats["threshold"] = display_threshold
     stat_label = STAT_LABELS.get(stat_field, stat_field)
     prop_line = get_prop_lines(player_name).get(stat_field)
 
@@ -187,7 +195,7 @@ def ask():
     ]
     if threshold is not None:
         answer_parts.append(
-            f"Hit {threshold}+ {stat_label} in {stats['games_above']} of {stats['games_counted']} games ({stats['frequency_pct']}% of the time)."
+            f"Hit {display_threshold}+ {stat_label} in {stats['games_above']} of {stats['games_counted']} games ({stats['frequency_pct']}% of the time)."
         )
     if prop_line:
         answer_parts.append(

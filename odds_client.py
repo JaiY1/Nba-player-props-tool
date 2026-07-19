@@ -67,9 +67,11 @@ def find_all_player_prop_lines(player_full_name: str, bookmaker: str = None):
     except (OddsApiError, requests.RequestException, KeyError, ValueError):
         return {}
 
-    # Group by (stat, sportsbook) first — over/under prices from different
-    # books can quote different lines, so they must never be merged together.
-    by_stat_book = {}
+    # Group by (stat, sportsbook, line) — over/under prices from different
+    # books can quote different lines, AND a single book posts multiple
+    # alternate lines per market (20.5 / 25.5 / 30.5), so prices must only
+    # ever pair up within the exact same quoted line.
+    by_stat_book_line = {}
     for row in rows:
         stat_field = MARKET_TO_STAT.get(row.get("market_type"))
         book = row.get("sportsbook")
@@ -77,7 +79,7 @@ def find_all_player_prop_lines(player_full_name: str, bookmaker: str = None):
             continue
         if bookmaker and book != bookmaker:
             continue
-        entry = by_stat_book.setdefault((stat_field, book), {
+        entry = by_stat_book_line.setdefault((stat_field, book, row.get("line")), {
             "bookmaker": book, "line": row.get("line"),
             "over_price": None, "under_price": None,
         })
@@ -87,9 +89,9 @@ def find_all_player_prop_lines(player_full_name: str, bookmaker: str = None):
         elif side == "under":
             entry["under_price"] = row.get("odds_american")
 
-    # Pick one book per stat — prefer whichever has both sides priced.
+    # Pick one entry per stat — prefer whichever has both sides priced.
     lines = {}
-    for (stat_field, _book), entry in by_stat_book.items():
+    for (stat_field, _book, _line), entry in by_stat_book_line.items():
         current = lines.get(stat_field)
         if current is None or (_is_complete(entry) and not _is_complete(current)):
             lines[stat_field] = entry

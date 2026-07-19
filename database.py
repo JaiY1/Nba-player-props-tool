@@ -145,6 +145,28 @@ def upsert_missed_games(games: list[dict]):
     conn.close()
 
 
+def replace_missed_games(player_id: int, season: str, games: list[dict]):
+    """Replace the stored missed games for one player-season with the freshly
+    computed set. A plain upsert can never REMOVE a row, so a game recorded as
+    "missed" (schedule says completed, box score not yet in the gamelog) stayed
+    missed forever even after the played row arrived — double-counting that
+    date in game windows and triggering false injury warnings."""
+    conn = get_conn()
+    conn.execute(
+        "DELETE FROM missed_games WHERE player_id = ? AND season = ?",
+        (player_id, season)
+    )
+    if games:
+        conn.executemany("""
+            INSERT OR IGNORE INTO missed_games
+                (player_id, player_name, season, game_date, matchup)
+            VALUES
+                (:player_id, :player_name, :season, :game_date, :matchup)
+        """, games)
+    conn.commit()
+    conn.close()
+
+
 def get_player_games(player_name: str, season: str = None):
     conn = get_conn()
     query = "SELECT * FROM player_games WHERE LOWER(player_name) = LOWER(?)"

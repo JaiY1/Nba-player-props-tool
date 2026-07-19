@@ -1,5 +1,5 @@
 import requests
-from database import upsert_games, upsert_missed_games
+from database import upsert_games, replace_missed_games
 
 # Unofficial JSON endpoints behind espn.com's own site (no key required). Used
 # instead of nba_api/stats.nba.com because NBA.com blocklists cloud/datacenter
@@ -239,8 +239,13 @@ def fetch_and_store(player_name: str, season: str = "2025-26"):
         # over this secondary lookup.
         schedule = None
 
+    # Only rebuild missed games when the schedule fetch succeeded — replacing
+    # with an empty set on a failed fetch would wipe known-good rows.
+    if schedule is None:
+        return player["full_name"], season, None
+
     missed = []
-    for event in (schedule.get("events", []) if schedule else []):
+    for event in schedule.get("events", []):
         competition = event["competitions"][0]
         status = competition.get("status", {}).get("type", {})
         if not status.get("completed"):
@@ -264,6 +269,6 @@ def fetch_and_store(player_name: str, season: str = "2025-26"):
             "game_date": iso_date,
             "matchup": matchup,
         })
-    upsert_missed_games(missed)
+    replace_missed_games(int(player["id"]), season, missed)
 
     return player["full_name"], season, None
