@@ -142,6 +142,24 @@ def _regular_season_events(gamelog: dict):
     return rows, idx
 
 
+def _current_stint(games_desc: list):
+    """Given a player's games sorted date-DESC, return (team_abbrev, cutoff):
+    the team from their most recent game, and — if they changed teams during
+    the season — the date their current-team stint began (None if they've been
+    on one team all season). Extracted from fetch_and_store so the trade
+    windowing is unit-testable."""
+    team_abbrev = games_desc[0]["matchup"].split()[0]
+    traded = any(g["matchup"].split()[0] != team_abbrev for g in games_desc)
+    cutoff = None
+    if traded:
+        cutoff = games_desc[0]["game_date"]
+        for g in games_desc:
+            if g["matchup"].split()[0] != team_abbrev:
+                break
+            cutoff = g["game_date"]
+    return team_abbrev, cutoff
+
+
 def fetch_and_store(player_name: str, season: str = "2025-26"):
     """Returns (full_name, effective_season, error). effective_season may
     differ from the requested season when the player belongs to the league
@@ -212,15 +230,7 @@ def fetch_and_store(player_name: str, season: str = "2025-26"):
     # schedule slots belong to a team they weren't on and would otherwise
     # show up as false "missed" games.
     games_desc = sorted(games, key=lambda g: g["game_date"], reverse=True)
-    team_abbrev = games_desc[0]["matchup"].split()[0]
-    traded = any(g["matchup"].split()[0] != team_abbrev for g in games_desc)
-    cutoff = None
-    if traded:
-        cutoff = games_desc[0]["game_date"]
-        for g in games_desc:
-            if g["matchup"].split()[0] != team_abbrev:
-                break
-            cutoff = g["game_date"]
+    team_abbrev, cutoff = _current_stint(games_desc)
 
     try:
         team_id = get_team_id(team_abbrev, sport=sport)

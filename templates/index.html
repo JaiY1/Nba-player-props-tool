@@ -216,7 +216,9 @@ async function submit() {
         <div class="tile"><div class="val">${t.val}</div><div class="lbl">${t.lbl}</div></div>
       `).join("");
 
-      renderGames(askData.games, s.threshold, askData.stat_label);
+      // threshold_cmp is the normalized comparison value (pct stats are stored
+      // as fractions while the user asks in percent) — fall back for old data
+      renderGames(askData.games, s.threshold_cmp !== undefined ? s.threshold_cmp : s.threshold, askData.stat_label);
 
       results.style.display = "block";
     }

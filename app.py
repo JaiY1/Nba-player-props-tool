@@ -185,6 +185,7 @@ def ask():
     stats = compute_stats(games, stat_field, threshold)
     if threshold is not None:
         stats["threshold"] = display_threshold
+        stats["threshold_cmp"] = threshold  # normalized value the chart compares against
     stat_label = STAT_LABELS.get(stat_field, stat_field)
     prop_line = get_prop_lines(player_name).get(stat_field)
 
