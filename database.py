@@ -81,7 +81,15 @@ def get_all_cached_prop_lines(player_name: str, game_date: str):
         (player_name, game_date)
     ).fetchall()
     conn.close()
-    return {r["stat_field"]: dict(r) for r in rows}
+    # Same shape as odds_client's fresh lines — callers shouldn't see extra
+    # DB columns (player_name, fetched_at, ...) only on the cached path.
+    return {
+        r["stat_field"]: {
+            "bookmaker": r["bookmaker"], "line": r["line"],
+            "over_price": r["over_price"], "under_price": r["under_price"],
+        }
+        for r in rows
+    }
 
 
 def was_prop_check_done(player_name: str, game_date: str) -> bool:

@@ -147,7 +147,10 @@ def ask():
     player_name = data.get("player", "").strip()
     question = data.get("question", "").strip()
     season = data.get("season", "2025-26")
-    last_n = int(data.get("last_n", 0))  # 0 = all games
+    try:
+        last_n = int(data.get("last_n") or 0)  # 0 = all games
+    except (TypeError, ValueError):
+        return jsonify({"error": "last_n must be a number."}), 400
 
     if not player_name or not question:
         return jsonify({"error": "Player and question are required."}), 400
@@ -190,8 +193,10 @@ def ask():
     prop_line = get_prop_lines(player_name).get(stat_field)
 
     scope = f"last {last_n} games" if last_n > 0 else "this season"
+    # games_counted, not total_games — the average is computed over games with
+    # this stat recorded, and the sentence should use the same denominator.
     answer_parts = [
-        f"{player_name} averages {stats['average']} {stat_label} per game over {stats['total_games']} games ({scope}).",
+        f"{player_name} averages {stats['average']} {stat_label} per game over {stats['games_counted']} games ({scope}).",
         f"High: {stats['max']} | Low: {stats['min']}."
     ]
     if threshold is not None:
