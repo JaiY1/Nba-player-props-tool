@@ -41,18 +41,16 @@ cp .env.example .env   # add a free SharpAPI key from sharpapi.io (optional —
 python app.py          # http://localhost:5000
 ```
 
-## Deploying (Render / Railway)
+## Deploying (Railway)
 
-The repo ships with a `Procfile` (`gunicorn app:app --bind 0.0.0.0:$PORT`),
-so both platforms can build and run it with no extra config:
+The repo ships with a `Dockerfile` and a `Procfile`
+(`gunicorn app:app --bind 0.0.0.0:$PORT`), so Railway builds and runs it with
+no extra config:
 
-1. Push this repo to GitHub.
-2. Create a new Web Service on [Render](https://render.com) (or Railway),
-   point it at the repo.
-3. Build command: `pip install -r requirements.txt`
-   Start command: `gunicorn app:app --bind 0.0.0.0:$PORT` (or just let the
-   Procfile handle it).
-4. Deploy — no environment variables required.
+1. In Railway, create a new project → Deploy from GitHub repo, and pick this repo.
+2. Railway injects `PORT`; the app already binds to it.
+3. Deploy — no environment variables required (add `SHARPAPI_KEY` for prop
+   lines if you have one).
 
 ## Notes
 
