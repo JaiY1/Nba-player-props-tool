@@ -84,6 +84,24 @@ def compute_stats(games: list[dict], stat_field: str, threshold: float = None):
     return result
 
 
+def _json_body():
+    """Request JSON as a dict — {} for a missing, non-JSON or non-object body,
+    so a bad request gets a 400 from the field checks instead of a 500."""
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+def _str_field(data: dict, key: str, default: str = "") -> str:
+    value = data.get(key, default)
+    return value.strip() if isinstance(value, str) else default
+
+
+def _valid_season(season: str) -> bool:
+    """NBA '2025-26' or WNBA 'WNBA-2026' — anything else would crash the ESPN
+    season-year conversion in nba_client."""
+    return bool(re.fullmatch(r"\d{4}-\d{2}|WNBA-\d{4}", season))
+
+
 def split_window(team_games: list[dict], last_n: int):
     """
     Take the last_n team games, split into played vs missed.
@@ -116,9 +134,9 @@ def player_suggestions():
 
 @app.route("/api/search", methods=["POST"])
 def search():
-    data = request.json
-    player_name = data.get("player", "").strip()
-    season = data.get("season", "2025-26")
+    data = _json_body()
+    player_name = _str_field(data, "player")
+    season = _str_field(data, "season", "2025-26") or "2025-26"
 
     if not player_name:
         return jsonify({"error": "Player name required."}), 400
@@ -127,7 +145,15 @@ def search():
     if mock_name:
         full_name, season = mock_name, MOCK_SEASON
     else:
-        full_name, season, err = fetch_and_store(player_name, season)
+        if not _valid_season(season):
+            return jsonify({"error": "Unknown season."}), 400
+        try:
+            full_name, season, err = fetch_and_store(player_name, season)
+        except Exception:
+            # find_player's ESPN search call isn't wrapped inside nba_client —
+            # an outage there must not surface as a bare 500.
+            app.logger.exception("fetch_and_store failed for %r", player_name)
+            return jsonify({"error": "Couldn't reach the stats API right now. Try again in a bit."}), 502
         if err:
             return jsonify({"error": err}), 404
 
@@ -143,10 +169,10 @@ def search():
 
 @app.route("/api/ask", methods=["POST"])
 def ask():
-    data = request.json
-    player_name = data.get("player", "").strip()
-    question = data.get("question", "").strip()
-    season = data.get("season", "2025-26")
+    data = _json_body()
+    player_name = _str_field(data, "player")
+    question = _str_field(data, "question")
+    season = _str_field(data, "season", "2025-26") or "2025-26"
     try:
         last_n = int(data.get("last_n") or 0)  # 0 = all games
     except (TypeError, ValueError):
@@ -246,9 +272,9 @@ def _opponent(matchup: str) -> str:
 def prop_lines():
     """Today's sportsbook lines for every tracked stat, for the UI to render as
     clickable chips. Player data must already be loaded via /api/search."""
-    data = request.json
-    player_name = data.get("player", "").strip()
-    season = data.get("season", "2025-26")
+    data = _json_body()
+    player_name = _str_field(data, "player")
+    season = _str_field(data, "season", "2025-26") or "2025-26"
 
     if not player_name:
         return jsonify({"error": "Player name required."}), 400

@@ -48,3 +48,32 @@ def test_ask_unloaded_player_404(client):
         "player": "nobody at all", "question": "points", "season": "2025-26",
     })
     assert r.status_code == 404
+
+
+def test_search_bad_body_is_400_not_500(client):
+    # Regression: a JSON null body / non-string player used to raise inside the
+    # route (AttributeError on .get/.strip) and return a 500.
+    for body in ("null", '{"player": 123}', '["x"]'):
+        r = client.post("/api/search", data=body, content_type="application/json")
+        assert r.status_code == 400, body
+
+
+def test_ask_non_string_question_is_400(client):
+    r = client.post("/api/ask", json={"player": "sonia citron", "question": None})
+    assert r.status_code == 400
+
+
+def test_search_rejects_malformed_season(client):
+    r = client.post("/api/search", json={"player": "some real player", "season": "garbage"})
+    assert r.status_code == 400
+
+
+def test_search_upstream_failure_is_502(client, monkeypatch):
+    import app as app_module
+
+    def boom(*a, **k):
+        raise RuntimeError("ESPN down")
+    monkeypatch.setattr(app_module, "fetch_and_store", boom)
+    r = client.post("/api/search", json={"player": "some real player", "season": "2025-26"})
+    assert r.status_code == 502
+    assert "error" in r.get_json()

@@ -133,6 +133,10 @@
 </div>
 
 <script>
+// Player names / matchups come from ESPN — escape before using innerHTML.
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
 async function submit() {
   const player = document.getElementById("playerInput").value.trim();
   const season = document.getElementById("seasonSelect").value;
@@ -147,6 +151,9 @@ async function submit() {
   const injuryEl = document.getElementById("injuryWarning");
   const statGrid = document.getElementById("statGrid");
   const emptyState = document.getElementById("emptyState");
+
+  // Enter in the question box would otherwise fire a second request mid-flight.
+  if (btn.disabled) return;
 
   errEl.style.display = "none"; errEl.textContent = "";
   statusEl.textContent = "";
@@ -188,9 +195,9 @@ async function submit() {
       answerBox.textContent = askData.answer;
 
       if (askData.injury_warning) {
-        let html = askData.injury_warning;
+        let html = esc(askData.injury_warning);
         if (askData.missed_games && askData.missed_games.length > 0) {
-          html += `<div class="missed">Missed: ${askData.missed_games.join(", ")}</div>`;
+          html += `<div class="missed">Missed: ${esc(askData.missed_games.join(", "))}</div>`;
         }
         injuryEl.innerHTML = html;
         injuryEl.style.display = "block";
@@ -213,7 +220,7 @@ async function submit() {
         tiles.push({ val: askData.prop_line.line, lbl: `${askData.prop_line.bookmaker} Line` });
       }
       statGrid.innerHTML = tiles.map(t => `
-        <div class="tile"><div class="val">${t.val}</div><div class="lbl">${t.lbl}</div></div>
+        <div class="tile"><div class="val">${esc(t.val)}</div><div class="lbl">${esc(t.lbl)}</div></div>
       `).join("");
 
       // threshold_cmp is the normalized comparison value (pct stats are stored
@@ -317,7 +324,7 @@ function renderGames(games, threshold, statLabel) {
   chart.innerHTML = played.slice().reverse().map(g => {
     const hit = threshold !== undefined && g.value >= threshold;
     const pct = Math.max(8, Math.round((g.value / maxVal) * 100));
-    return `<div class="bar${hit ? ' hit' : ''}" style="height:${pct}%" title="${g.date} ${g.opp}: ${g.value}"></div>`;
+    return `<div class="bar${hit ? ' hit' : ''}" style="height:${pct}%" title="${esc(g.date + " " + g.opp + ": " + g.value)}"></div>`;
   }).join("");
   chartSection.style.display = "block";
 
@@ -326,7 +333,7 @@ function renderGames(games, threshold, statLabel) {
     const missed = g.value === null || g.value === undefined;
     const hit = !missed && threshold !== undefined && g.value >= threshold;
     const cls = missed ? "missed" : (hit ? "hit" : "");
-    return `<div class="log-row ${cls}"><div>${g.date}</div><div>${g.opp}</div><div class="r">${missed ? "—" : g.value}</div><div class="r">${missed ? "DNP" : (hit ? "✓" : "—")}</div></div>`;
+    return `<div class="log-row ${cls}"><div>${esc(g.date)}</div><div>${esc(g.opp)}</div><div class="r">${missed ? "—" : g.value}</div><div class="r">${missed ? "DNP" : (hit ? "✓" : "—")}</div></div>`;
   }).join("");
   logSection.style.display = "block";
 }
@@ -336,7 +343,7 @@ async function fetchSuggestions(q) {
   const names = await res.json();
   acIndex = -1;
   if (!names.length) { acList.style.display = "none"; return; }
-  acList.innerHTML = names.map(n => `<div>${n}</div>`).join("");
+  acList.innerHTML = names.map(n => `<div>${esc(n)}</div>`).join("");
   acList.style.display = "block";
   acList.querySelectorAll("div").forEach(el => {
     el.addEventListener("mousedown", () => {
